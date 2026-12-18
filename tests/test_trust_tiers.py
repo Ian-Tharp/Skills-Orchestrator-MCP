@@ -314,13 +314,37 @@ async def test_restricted_blocks_subprocesses(
     storage: Storage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("SKILL_ORCHESTRATOR_TRUST_TIER", "restricted")
-    # The run itself starts (on Windows that includes a venv launcher)...
+    # The run itself starts...
     plain = await server._run_code("__result__ = 1")
     assert plain.status == server.STATUS_OK and plain.result == 1, plain.text
     # ...but the code cannot start another process.
     outcome = await server._run_code(SPAWN)
     assert outcome.status == server.STATUS_ERROR, outcome.text
     assert "before reporting a result" not in outcome.text
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="job objects are Windows only")
+async def test_limits_hold_when_the_server_is_slow_to_attach(
+    storage: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A venv's python.exe used to start the real interpreter before the server
+    # (busy with other runs) had put it in its job, so no limit applied to it.
+    real_attach = server.process_tree.ProcessTree.attach
+
+    def slow_attach(self: server.process_tree.ProcessTree, pid: int) -> str | None:
+        time.sleep(0.5)
+        return real_attach(self, pid)
+
+    monkeypatch.setattr(server.process_tree.ProcessTree, "attach", slow_attach)
+    monkeypatch.setenv("SKILL_ORCHESTRATOR_TRUST_TIER", "restricted")
+
+    outcome = await server._run_code(SPAWN)
+    assert outcome.status == server.STATUS_ERROR, outcome.text
+    assert "before reporting a result" not in outcome.text
+
+    # Still the server's own environment, not the base interpreter's.
+    run = await server._run_code("__result__ = [sys.executable, sys.prefix]")
+    assert run.result == [sys.executable, sys.prefix], run.text
 
 
 async def test_status_reports_trust_tier(

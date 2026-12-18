@@ -2137,8 +2137,9 @@ async def _run_code(
             # Windows job object). The whole tree is killed when the run ends.
             # stdin=DEVNULL keeps input() from blocking; close_fds avoids
             # leaking the stdio MCP transport's handles into the child.
+            python, python_env = process_tree.interpreter_command()
             proc = await asyncio.create_subprocess_exec(
-                sys.executable,
+                python,
                 str(runner_path),
                 str(payload_path),
                 stdin=asyncio.subprocess.DEVNULL,
@@ -2147,9 +2148,12 @@ async def _run_code(
                 cwd=str(tmp_dir),
                 # Never inherit the server's environment: it may hold the
                 # client's API keys. Only allowlisted names reach the child.
-                env=sandbox_env.build_child_env(
-                    allow_passthrough=policy.allow_env_passthrough
-                ),
+                env={
+                    **sandbox_env.build_child_env(
+                        allow_passthrough=policy.allow_env_passthrough
+                    ),
+                    **python_env,
+                },
                 close_fds=True,
                 **tree.popen_kwargs(),
             )

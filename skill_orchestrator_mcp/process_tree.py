@@ -17,7 +17,10 @@ is killed when the run ends, whether it finished, failed or timed out:
 
 On Windows the child cannot be created already inside the job, so the
 runner waits for a start-gate file that is written only after the child has
-been assigned to the job. No skill code runs outside the job.
+been assigned to the job. The child must be the interpreter itself, not a
+venv launcher (see ``interpreter_command``): a launcher may start the real
+interpreter before it is assigned, leaving that one outside the job. No skill
+code runs outside the job.
 
 POSIX resource limits are applied by the runner itself (``setrlimit``)
 before any skill code runs; see ``_RUNNER_SOURCE`` in ``server.py``.
@@ -31,7 +34,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .trust_tiers import ResourceLimits
 
@@ -140,22 +143,19 @@ class ProcessTree:
                 pass
 
 
-def venv_launcher_processes() -> int:
-    """Extra processes the interpreter itself needs before any skill code runs.
+def interpreter_command() -> Tuple[str, Dict[str, str]]:
+    """(executable, extra env) that start this interpreter as a single process.
 
     In a Windows virtual environment ``python.exe`` is a launcher that starts
     the base interpreter as a child process (both the stdlib ``venv``
-    redirector and uv's trampoline), so a run needs two processes in its job.
+    redirector and uv's trampoline). Start the base interpreter directly and
+    point it at the environment, the way ``multiprocessing`` does.
     """
     if sys.platform == "win32":
-        base = getattr(sys, "_base_executable", sys.executable)
-        try:
-            same = os.path.samefile(base, sys.executable)
-        except OSError:
-            same = os.path.normcase(base) == os.path.normcase(sys.executable)
-        return 0 if same else 1
-    else:
-        return 0
+        base = getattr(sys, "_base_executable", None) or sys.executable
+        if os.path.normcase(base) != os.path.normcase(sys.executable):
+            return base, {"__PYVENV_LAUNCHER__": sys.executable}
+    return sys.executable, {}
 
 
 async def wait_for_exit(proc: "asyncio.subprocess.Process", timeout: float) -> bool:
@@ -280,7 +280,7 @@ if sys.platform == "win32":
             info.JobMemoryLimit = limits.memory_mb * 1024 * 1024
         if not limits.allow_subprocesses:
             flags |= _JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-            info.BasicLimitInformation.ActiveProcessLimit = 1 + venv_launcher_processes()
+            info.BasicLimitInformation.ActiveProcessLimit = 1
         info.BasicLimitInformation.LimitFlags = flags
         if not _kernel32.SetInformationJobObject(
             job, _JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
