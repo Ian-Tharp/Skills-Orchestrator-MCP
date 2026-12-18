@@ -297,23 +297,32 @@ def _body(skill: Mapping[str, Any], module: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _check_confined(path: Path, confine_to: Optional[Path]) -> None:
+    if confine_to is not None and confine_to not in path.resolve().parents:
+        raise SkillMdError(f"{path} links outside the allowed folder '{confine_to}'")
+
+
 def export_skill_dir(
     skill: Mapping[str, Any],
     directory: Path,
     *,
     common_imports: str,
     overwrite: bool = False,
+    confine_to: Optional[Path] = None,
 ) -> Tuple[Path, List[Path]]:
     """Write a skill as an agentskills.io folder under ``directory``.
 
     Returns (skill folder, files written). Refuses to touch an existing
     non-empty folder unless ``overwrite``; even then only the files listed
-    above are replaced, nothing is deleted.
+    above are replaced, nothing is deleted. With ``confine_to`` (a resolved
+    folder), nothing is written if any of the files, after following links,
+    would end up outside it.
     """
     name = str(skill["name"])
     spec_name = to_spec_name(name)
     module = script_module_name(name)
     root = directory / spec_name
+    _check_confined(root, confine_to)
     if root.exists() and not root.is_dir():
         raise SkillMdError(f"{root} exists and is not a directory")
     if root.is_dir() and any(root.iterdir()) and not overwrite:
@@ -353,6 +362,8 @@ def export_skill_dir(
     if skill.get("parameters_schema"):
         files[SCHEMA_FILE] = json.dumps(skill["parameters_schema"], indent=2) + "\n"
 
+    for rel in files:
+        _check_confined(root / rel, confine_to)
     written: List[Path] = []
     for rel, content in files.items():
         path = root / rel

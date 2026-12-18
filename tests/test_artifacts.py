@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from pathlib import Path
+from typing import Any
 
 from skill_orchestrator_mcp.artifacts import ArtifactStore
 
@@ -199,3 +202,46 @@ def test_delete_twice_is_idempotent(tmp_path: Path) -> None:
 
     assert store.delete(ref.artifact_id) is True
     assert store.delete(ref.artifact_id) is False
+
+
+def test_sweep_deletes_only_what_is_safe_to_delete(tmp_path: Path) -> None:
+    store = ArtifactStore(tmp_path / "artifacts")
+    year_ago = time.time() - 365 * 86400
+
+    def put(**kw: Any) -> str:
+        ref = store.put_text("data", **kw)
+        os.utime(ref.meta_path, (year_ago, year_ago))
+        return ref.artifact_id
+
+    unused = put(generated=True)
+    stored_on_purpose = put()
+    recently_read = put(generated=True)
+    assert store.get_text_chunk(recently_read) is not None
+    recent = store.put_text("data", generated=True).artifact_id
+    referenced = put(generated=True)
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"report": f"artifact://{referenced}"}))
+    legacy = put(generated=True)  # written before the marker existed
+    legacy_path = tmp_path / "artifacts" / f"{legacy}.meta.json"
+    legacy_path.write_text(
+        json.dumps({k: v for k, v in json.loads(legacy_path.read_text()).items() if k != "generated"})
+    )
+    os.utime(legacy_path, (year_ago, year_ago))
+    expired = store.put_text("data", ttl_seconds=60)
+    expired.meta_path.write_text(
+        json.dumps({"id": expired.artifact_id, "expires_at": "2000-01-01T00:00:00+00:00"})
+    )
+
+    def left() -> set[str]:
+        return {p.name.split(".")[0] for p in (tmp_path / "artifacts").iterdir()}
+
+    everything = left()
+    kept = {stored_on_purpose, recently_read, recent, referenced, legacy}
+    assert everything == kept | {unused, expired.artifact_id}
+
+    # Can't tell what is referenced: only the explicitly expired one goes.
+    assert store.sweep(max_unused_seconds=86400, references=[tmp_path / "unreadable"]) == 1
+    assert left() == kept | {unused}
+    assert store.sweep(max_unused_seconds=None, references=[state]) == 0
+    assert store.sweep(max_unused_seconds=86400, references=[state]) == 1
+    assert left() == kept

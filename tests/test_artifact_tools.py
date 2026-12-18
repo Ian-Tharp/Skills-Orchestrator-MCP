@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import time
 
 import pytest
 from pydantic import ValidationError
 
 from skill_orchestrator_mcp import server
-from skill_orchestrator_mcp.models import GetArtifactInput, StoreArtifactInput
+from skill_orchestrator_mcp.models import (
+    ExecuteCodeInput,
+    GetArtifactInput,
+    ReturnMode,
+    StoreArtifactInput,
+)
 
 from .conftest import Storage
 
@@ -50,3 +58,32 @@ def test_artifact_input_validation() -> None:
         StoreArtifactInput(content="x", ttl_seconds=0)
     with pytest.raises(ValidationError):
         GetArtifactInput(artifact_id="a", limit=200_001)
+
+
+async def test_old_run_output_is_cleaned_up_by_later_runs(
+    storage: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> str:
+        out = await server.execute_code(ExecuteCodeInput(code="1", return_mode=ReturnMode.HANDLE))
+        return str(json.loads(out)["artifact_id"])
+
+    def age(artifact_id: str) -> None:
+        year_ago = time.time() - 365 * 86400
+        os.utime(storage.artifacts_dir / f"{artifact_id}.meta.json", (year_ago, year_ago))
+
+    monkeypatch.setattr(server, "_last_artifact_sweep_monotonic", time.monotonic())
+    old, remembered = await run(), await run()
+    server._save_state("default", {"last_report": remembered})
+    stored = json.loads(await server.store_artifact(StoreArtifactInput(content="mine")))["artifact_id"]
+    for artifact_id in (old, remembered, stored):
+        age(artifact_id)
+
+    monkeypatch.setattr(server, "_last_artifact_sweep_monotonic", None)
+    await run()
+
+    old_path = storage.artifacts_dir / f"{old}.data"
+    deadline = time.monotonic() + 10
+    while old_path.exists() and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert not old_path.exists()
+    assert server.ARTIFACT_STORE.get_meta(remembered) and server.ARTIFACT_STORE.get_meta(stored)

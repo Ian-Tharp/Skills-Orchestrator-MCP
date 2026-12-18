@@ -3,6 +3,11 @@ Artifact Store
 
 Stores large tool outputs out-of-band (on disk) and returns lightweight handles.
 This supports "progressive disclosure" and reduces context pressure for MCP clients.
+
+Cleanup (``sweep``) removes only artifacts whose own TTL has passed and output
+the server stored by itself (``generated``) that nobody has read for a long
+time. Anything stored on purpose without a TTL is kept forever, and so is
+every artifact written before the ``generated`` marker existed.
 """
 
 from __future__ import annotations
@@ -11,16 +16,18 @@ import json
 import os
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from . import fileio
 
 DEFAULT_MAX_ARTIFACT_BYTES = 5 * 1024 * 1024  # 5 MiB
 DEFAULT_CHUNK_BYTES = 10_000  # for tool responses
+_META_SUFFIX = ".meta.json"
 
 
 def _utc_now() -> datetime:
@@ -86,7 +93,9 @@ class ArtifactStore:
         mime_type: str = "text/plain",
         name: Optional[str] = None,
         ttl_seconds: Optional[int] = None,
+        generated: bool = False,
     ) -> ArtifactRef:
+        """Store text. ``generated`` marks output nobody asked to keep (see ``sweep``)."""
         data = content.encode("utf-8", errors="replace")
         if len(data) > self._max_bytes:
             truncated = data[: self._max_bytes]
@@ -110,6 +119,7 @@ class ArtifactStore:
             "mime_type": mime_type,
             "name": name,
             "size_bytes": len(data),
+            "generated": generated,
         }
 
         with self._lock:
@@ -119,21 +129,56 @@ class ArtifactStore:
         return ref
 
     def get_meta(self, artifact_id: str) -> Optional[Dict[str, Any]]:
-        ref = self._ref(artifact_id)
-        if not ref.meta_path.exists():
+        meta = self._read_meta(artifact_id)
+        if meta is None:
             return None
-        try:
-            with ref.meta_path.open("r", encoding="utf-8") as f:
-                meta = json.load(f)
-        except Exception:
-            return None
-        if not isinstance(meta, dict):
-            return None
-
         if self._is_expired(meta):
             self.delete(artifact_id)
             return None
+        try:
+            os.utime(self._ref(artifact_id).meta_path)  # last use, for sweep()
+        except OSError:
+            pass
         return meta
+
+    def sweep(self, *, max_unused_seconds: Optional[float], references: Iterable[Path] = ()) -> int:
+        """Delete artifacts that are safe to delete; returns how many.
+
+        Those are artifacts whose TTL has passed, and (unless
+        ``max_unused_seconds`` is None) generated ones without a TTL that were
+        not written or read for that long and whose ID appears in none of the
+        ``references`` files. If one of those can't be read, no unused
+        artifact is deleted.
+        """
+        removed = 0
+        unused: List[str] = []
+        for path in self._dir.glob(f"?*{_META_SUFFIX}"):
+            artifact_id = path.name[: -len(_META_SUFFIX)]
+            meta = self._read_meta(artifact_id)
+            if meta is None:
+                continue
+            if self._is_expired(meta):
+                removed += self.delete(artifact_id)
+            elif (
+                max_unused_seconds is not None
+                and meta.get("generated") is True
+                and not meta.get("expires_at")
+                and self._unused_for(path) > max_unused_seconds
+            ):
+                unused.append(artifact_id)
+
+        if unused and max_unused_seconds is not None:
+            for reference in references:
+                try:
+                    text = reference.read_bytes()
+                except OSError:
+                    return removed
+                unused = [a for a in unused if a.encode() not in text]
+            for artifact_id in unused:
+                # Look again: it may have been read while we were searching.
+                if self._unused_for(self._ref(artifact_id).meta_path) > max_unused_seconds:
+                    removed += self.delete(artifact_id)
+        return removed
 
     def get_text_chunk(
         self,
@@ -189,6 +234,22 @@ class ArtifactStore:
         return removed_any
 
     # ------------------------- internal -------------------------
+
+    def _read_meta(self, artifact_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            with self._ref(artifact_id).meta_path.open("r", encoding="utf-8") as f:
+                meta = json.load(f)
+        except Exception:
+            return None
+        return meta if isinstance(meta, dict) else None
+
+    @staticmethod
+    def _unused_for(meta_path: Path) -> float:
+        """Seconds since the artifact was written or last read (0 if it is gone)."""
+        try:
+            return time.time() - meta_path.stat().st_mtime
+        except OSError:
+            return 0.0
 
     def _ref(self, artifact_id: str) -> ArtifactRef:
         safe_id = "".join(c for c in artifact_id if c.isalnum())[:64]

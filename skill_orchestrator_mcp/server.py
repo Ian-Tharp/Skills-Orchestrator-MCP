@@ -22,6 +22,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from contextlib import redirect_stderr, redirect_stdout
@@ -37,7 +38,7 @@ from mcp.types import ToolAnnotations
 from . import fileio, process_tree, sandbox_env, skill_md, trust_tiers
 from . import skill_contracts as contracts
 from . import skill_verification as verification
-from .artifacts import ArtifactStore
+from .artifacts import ArtifactRef, ArtifactStore
 from .locking import file_lock
 from .models import (
     CreateSkillInput,
@@ -199,6 +200,43 @@ def _state_lock() -> Any:
 def _skills_lock() -> Any:
     """Serialize skill create/update/rollback/delete across threads and processes."""
     return file_lock(DEFAULT_SKILLS_DIR / ".skills.lock")
+
+
+# Output the server stored by itself is deleted once nobody has read it for this
+# many days (0 = keep forever). See ArtifactStore.sweep for what is never deleted.
+ARTIFACT_MAX_UNUSED_DAYS = max(0, _get_int_env("SKILL_ORCHESTRATOR_ARTIFACT_MAX_UNUSED_DAYS", 90))
+_ARTIFACT_SWEEP_INTERVAL_SECONDS = 24 * 60 * 60.0
+_last_artifact_sweep_monotonic: Optional[float] = None
+
+
+def _sweep_artifacts() -> int:
+    return ARTIFACT_STORE.sweep(
+        max_unused_seconds=ARTIFACT_MAX_UNUSED_DAYS * 86400.0 or None,
+        references=[*DEFAULT_STATE_DIR.glob("*.json"), *DEFAULT_SKILLS_DIR.glob("*.json")],
+    )
+
+
+def _store_output(
+    text: str, *, name: str, mime_type: str = "text/markdown", ttl_seconds: Optional[int] = None
+) -> ArtifactRef:
+    """Store output nobody asked to keep; once a day, also clean up old output."""
+    global _last_artifact_sweep_monotonic
+    ref = ARTIFACT_STORE.put_text(
+        text, mime_type=mime_type, name=name, ttl_seconds=ttl_seconds, generated=True
+    )
+    now = time.monotonic()
+    last = _last_artifact_sweep_monotonic
+    if last is None or now - last >= _ARTIFACT_SWEEP_INTERVAL_SECONDS:
+        _last_artifact_sweep_monotonic = now
+
+        def _run() -> None:
+            try:
+                _sweep_artifacts()
+            except Exception:
+                pass  # best effort; tried again in a day
+
+        threading.Thread(target=_run, name="artifact-sweep", daemon=True).start()
+    return ref
 
 
 class StateCommitError(Exception):
@@ -1002,9 +1040,8 @@ async def invoke_skill(params: InvokeSkillInput) -> str:
 
 {warning_text + chr(10) + chr(10) if warning_text else ''}{outcome.text}"""
 
-    ref = ARTIFACT_STORE.put_text(
+    ref = _store_output(
         full_text,
-        mime_type="text/markdown",
         name=f"invoke_skill:{params.skill_name}",
         ttl_seconds=params.artifact_ttl_seconds,
     )
@@ -1075,9 +1112,8 @@ async def execute_code(params: ExecuteCodeInput) -> str:
     await asyncio.to_thread(_record_outcome, outcome, kind=KIND_CODE)
     output = outcome.text
 
-    ref = ARTIFACT_STORE.put_text(
+    ref = _store_output(
         output,
-        mime_type="text/markdown",
         name="execute_code",
         ttl_seconds=params.artifact_ttl_seconds,
     )
@@ -3011,20 +3047,23 @@ async def delete_skill(name: str, confirm: bool = False, force: bool = False) ->
 # Portability: SKILL.md (agentskills.io) export / import
 # =============================================================================
 
+def _portable_root() -> Optional[Path]:
+    raw = os.environ.get("SKILL_ORCHESTRATOR_PORTABLE_ROOT", "").strip()
+    return Path(raw).expanduser().resolve() if raw else None
+
+
 def _portable_path(raw: str) -> Tuple[Optional[Path], Optional[str]]:
     """Resolve a client-supplied folder path; enforce SKILL_ORCHESTRATOR_PORTABLE_ROOT if set."""
     path = Path(raw).expanduser()
     if not path.is_absolute():
         return None, f"Error: Path must be absolute, got '{raw}'."
     path = path.resolve()
-    root_raw = os.environ.get("SKILL_ORCHESTRATOR_PORTABLE_ROOT", "").strip()
-    if root_raw:
-        root = Path(root_raw).expanduser().resolve()
-        if path != root and root not in path.parents:
-            return None, (
-                f"Error: '{path}' is outside the allowed folder '{root}' "
-                "(SKILL_ORCHESTRATOR_PORTABLE_ROOT)."
-            )
+    root = _portable_root()
+    if root is not None and path != root and root not in path.parents:
+        return None, (
+            f"Error: '{path}' is outside the allowed folder '{root}' "
+            "(SKILL_ORCHESTRATOR_PORTABLE_ROOT)."
+        )
     return path, None
 
 
@@ -3061,9 +3100,16 @@ async def export_skill(name: str, directory: str, overwrite: bool = False) -> st
     target, error = _portable_path(directory)
     if error or target is None:
         return error or "Error: invalid directory."
+    follow_links = os.environ.get(
+        "SKILL_ORCHESTRATOR_EXPORT_FOLLOW_LINKS", "off"
+    ).strip().lower() in ("1", "on", "true", "yes")
     try:
         root, written = skill_md.export_skill_dir(
-            skill, target, common_imports=_COMMON_IMPORTS, overwrite=overwrite
+            skill,
+            target,
+            common_imports=_COMMON_IMPORTS,
+            overwrite=overwrite,
+            confine_to=None if follow_links else _portable_root(),
         )
     except (skill_md.SkillMdError, OSError) as e:
         return f"Error: Could not export '{name}': {e}"
