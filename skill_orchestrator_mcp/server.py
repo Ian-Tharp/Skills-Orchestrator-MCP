@@ -151,6 +151,8 @@ MAX_EXECUTION_TIME = max(
     ),
 )  # seconds
 MAX_OUTPUT_SIZE = 100_000  # characters
+# Bytes of stdout (and of stderr) held in memory per run; the rest is read and dropped.
+MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 
 # Subprocess termination grace period (avoid hangs after kill on Windows)
 SUBPROCESS_TERMINATION_GRACE_SECONDS = max(
@@ -256,7 +258,7 @@ def _load_skill(name: str) -> Optional[Dict[str, Any]]:
         return None
     path = _get_skill_path(name)
     if path.exists():
-        with open(path, 'r') as f:
+        with fileio.open_text(path) as f:
             return cast(Dict[str, Any], json.load(f))
     return None
 
@@ -293,7 +295,7 @@ def _load_state(namespace: str) -> Dict[str, Any]:
     """Load state from disk."""
     path = _get_state_path(namespace)
     if path.exists():
-        with open(path, 'r', encoding='utf-8') as f:
+        with fileio.open_text(path) as f:
             return cast(Dict[str, Any], json.load(f))
     return {}
 
@@ -1464,6 +1466,19 @@ def _state_apply(data, op):
     return _state_nested_delete(data, op['key'])
 
 
+def _state_open(path):
+    # On Windows, opening a state file fails while another process is replacing
+    # it: retry briefly (same as fileio.open_text, which isn't importable here).
+    import os as _os
+    import time as _time
+    for attempt in range(9 if _os.name == 'nt' else 0):
+        try:
+            return open(path, 'r', encoding='utf-8')
+        except PermissionError:
+            _time.sleep(0.02 * (attempt + 1))
+    return open(path, 'r', encoding='utf-8')
+
+
 def _state_namespace_data(namespace):
     import json as _json
     import os as _os
@@ -1475,7 +1490,7 @@ def _state_namespace_data(namespace):
         if state_dir:
             path = _os.path.join(state_dir, namespace + '.json')
             if _os.path.exists(path):
-                with open(path, 'r', encoding='utf-8') as f:
+                with _state_open(path) as f:
                     loaded = _json.load(f)
                 if isinstance(loaded, dict):
                     data = loaded
@@ -2041,6 +2056,17 @@ if __name__ == "__main__":
 """.lstrip()
 
 
+async def _read_capped(stream: asyncio.StreamReader) -> bytes:
+    """Read a child's output to the end, keeping only the first MAX_CAPTURE_BYTES.
+
+    The rest is still drained so the child never blocks on a full pipe.
+    """
+    kept = bytearray()
+    while chunk := await stream.read(65536):
+        kept += chunk[: MAX_CAPTURE_BYTES - len(kept)]
+    return bytes(kept)
+
+
 async def _run_code(
     code: str,
     context: Optional[Dict[str, Any]] = None,
@@ -2062,6 +2088,8 @@ async def _run_code(
     writes are dropped even when the run succeeds (verification runs).
     """
 
+    # The operator's maximum applies whatever the client asked for.
+    timeout = min(timeout, MAX_EXECUTION_TIME_LIMIT)
     policy = trust_tiers.current_policy()
     exec_mode = os.environ.get("SKILL_ORCHESTRATOR_EXEC_MODE", "subprocess").strip().lower()
     # The restricted tier never runs code inside the server.
@@ -2124,8 +2152,9 @@ async def _run_code(
             # Windows job object). The whole tree is killed when the run ends.
             # stdin=DEVNULL keeps input() from blocking; close_fds avoids
             # leaking the stdio MCP transport's handles into the child.
+            python, python_env = process_tree.interpreter_command()
             proc = await asyncio.create_subprocess_exec(
-                sys.executable,
+                python,
                 str(runner_path),
                 str(payload_path),
                 stdin=asyncio.subprocess.DEVNULL,
@@ -2134,9 +2163,12 @@ async def _run_code(
                 cwd=str(tmp_dir),
                 # Never inherit the server's environment: it may hold the
                 # client's API keys. Only allowlisted names reach the child.
-                env=sandbox_env.build_child_env(
-                    allow_passthrough=policy.allow_env_passthrough
-                ),
+                env={
+                    **sandbox_env.build_child_env(
+                        allow_passthrough=policy.allow_env_passthrough
+                    ),
+                    **python_env,
+                },
                 close_fds=True,
                 **tree.popen_kwargs(),
             )
@@ -2157,7 +2189,7 @@ async def _run_code(
                     )
 
                 readers = [
-                    asyncio.ensure_future(stream.read())
+                    asyncio.ensure_future(_read_capped(stream))
                     for stream in (proc.stdout, proc.stderr)
                     if stream is not None
                 ]
@@ -2875,7 +2907,7 @@ def _delete_skill_locked(name: str, confirm: bool = False, force: bool = False) 
                 "break them. Update those skills first, or pass force=True to delete anyway."
             )
 
-        path.unlink()
+        fileio.unlink(path)
         SKILL_INDEX.remove(name)
         USAGE_TRACKER.remove(name)
         SKILL_VERSIONS.remove_all(name)
