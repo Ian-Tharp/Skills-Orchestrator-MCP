@@ -151,6 +151,8 @@ MAX_EXECUTION_TIME = max(
     ),
 )  # seconds
 MAX_OUTPUT_SIZE = 100_000  # characters
+# Bytes of stdout (and of stderr) held in memory per run; the rest is read and dropped.
+MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 
 # Subprocess termination grace period (avoid hangs after kill on Windows)
 SUBPROCESS_TERMINATION_GRACE_SECONDS = max(
@@ -2054,6 +2056,17 @@ if __name__ == "__main__":
 """.lstrip()
 
 
+async def _read_capped(stream: asyncio.StreamReader) -> bytes:
+    """Read a child's output to the end, keeping only the first MAX_CAPTURE_BYTES.
+
+    The rest is still drained so the child never blocks on a full pipe.
+    """
+    kept = bytearray()
+    while chunk := await stream.read(65536):
+        kept += chunk[: MAX_CAPTURE_BYTES - len(kept)]
+    return bytes(kept)
+
+
 async def _run_code(
     code: str,
     context: Optional[Dict[str, Any]] = None,
@@ -2174,7 +2187,7 @@ async def _run_code(
                     )
 
                 readers = [
-                    asyncio.ensure_future(stream.read())
+                    asyncio.ensure_future(_read_capped(stream))
                     for stream in (proc.stdout, proc.stderr)
                     if stream is not None
                 ]

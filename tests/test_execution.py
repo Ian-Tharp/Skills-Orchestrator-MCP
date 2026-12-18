@@ -82,6 +82,14 @@ async def test_large_stdout_is_truncated() -> None:
     assert "[truncated, 501 characters omitted]" in out
 
 
+async def test_captured_output_is_bounded_in_server_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "MAX_CAPTURE_BYTES", 10)
+    # More than a pipe holds: the run only finishes if the excess is drained.
+    out = await _run("print('a' * 1_000_000)\n__result__ = 'finished'")
+    assert "```\naaaaaaaaaa\n```" in out
+    assert "finished" in out
+
+
 async def test_stdin_is_closed_so_input_does_not_hang() -> None:
     out = await _run("input()")
     assert "EOFError" in out
