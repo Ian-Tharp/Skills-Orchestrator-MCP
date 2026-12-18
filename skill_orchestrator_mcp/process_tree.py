@@ -158,6 +158,25 @@ def interpreter_command() -> Tuple[str, Dict[str, str]]:
     return sys.executable, {}
 
 
+def protect_server_process() -> bool:
+    """Linux: stop same-user processes from reading this process's memory and environment.
+
+    Clearing the "dumpable" flag makes ``/proc/<pid>/environ``, ``/proc/<pid>/mem``
+    and ptrace root-only for this process. Programs it starts get the flag back
+    when they exec. Returns False where that is not available (or refused).
+    """
+    if sys.platform == "linux":
+        import ctypes
+
+        pr_set_dumpable = 4
+        try:
+            return bool(ctypes.CDLL(None).prctl(pr_set_dumpable, 0, 0, 0, 0) == 0)
+        except (OSError, AttributeError):
+            return False
+    else:
+        return False
+
+
 async def wait_for_exit(proc: "asyncio.subprocess.Process", timeout: float) -> bool:
     """Wait until the root process exits; True if it did within ``timeout``.
 
@@ -182,10 +201,14 @@ async def wait_for_exit(proc: "asyncio.subprocess.Process", timeout: float) -> b
 
 
 async def _taskkill(pid: int) -> None:
+    # Full path: a bare name is also looked up in the current directory.
+    system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+    taskkill = os.path.join(system_root, "System32", "taskkill.exe")
+
     def _run() -> None:
         try:
             subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                [taskkill, "/T", "/F", "/PID", str(pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

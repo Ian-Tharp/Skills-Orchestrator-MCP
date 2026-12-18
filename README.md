@@ -881,7 +881,15 @@ Treat the server as having the permissions of that user.
   (the restricted tier blocks new processes, which closes this), and on
   Windows a same-user process can open and change its job object. There is
   no CPU limit beyond the wall-clock timeout, and no disk-quota limit.
-- **Other processes:** no namespaces, seccomp, or containers.
+- **Other processes:** no namespaces, seccomp, or containers. Code in a run
+  can read whatever the operating system lets the server's user read about
+  other processes. On Linux that includes `/proc/<pid>/environ`, the
+  environment a process was started with. The server blocks this for its own
+  process (non-root only), but **not** for the program that started it: the MCP
+  client or a wrapper such as `uv run` usually holds the same variables. So
+  the scrubbed environment keeps secrets from being passed on by accident; it
+  does not hide them from code that goes looking. Keep secrets you can't
+  expose out of that environment, or run the server in a container.
 - **In-process mode:** `SKILL_ORCHESTRATOR_EXEC_MODE=inprocess` runs code
   inside the server with full access to its memory and environment (no
   scrub, no timeout, no limits). Do not use it with untrusted code. The

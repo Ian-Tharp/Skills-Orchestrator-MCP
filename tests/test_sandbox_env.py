@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
+from typing import Any
 
 import pytest
 
-from skill_orchestrator_mcp import sandbox_env, server
+from skill_orchestrator_mcp import process_tree, sandbox_env, server
 from skill_orchestrator_mcp.models import (
     CreateSkillInput,
     ExecuteCodeInput,
@@ -242,3 +245,50 @@ def test_server_env_untouched_by_build() -> None:
     before = dict(os.environ)
     sandbox_env.build_child_env()
     assert dict(os.environ) == before
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc is Linux only")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root can read everything")
+def test_server_environment_is_not_readable_through_proc() -> None:
+    # A throwaway process plays the server; its child tries to read its environment.
+    script = """
+import os, subprocess, sys
+from skill_orchestrator_mcp import process_tree
+
+def child_reads_parent():
+    code = "import os; print(b'FAKE_TOKEN' in open(f'/proc/{os.getppid()}/environ', 'rb').read())"
+    return subprocess.run([sys.executable, "-c", code], env={}, capture_output=True, text=True)
+
+before = child_reads_parent()
+assert before.stdout.strip() == "True", before
+assert process_tree.protect_server_process()
+after = child_reads_parent()
+assert after.returncode != 0 and "PermissionError" in after.stderr, after
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "FAKE_TOKEN": "x"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="taskkill is Windows only")
+async def test_taskkill_fallback_runs_the_system_binary(monkeypatch: pytest.MonkeyPatch) -> None:
+    victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    commands = []
+    real_run = subprocess.run
+
+    def spy(cmd: list[str], **kw: Any) -> Any:
+        commands.append(cmd)
+        return real_run(cmd, **kw)
+
+    monkeypatch.setattr(process_tree.subprocess, "run", spy)
+    try:
+        await process_tree._taskkill(victim.pid)
+        assert victim.wait(timeout=10) != 0
+    finally:
+        victim.kill()
+    assert os.path.isabs(commands[0][0])
