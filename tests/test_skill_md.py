@@ -160,6 +160,50 @@ async def test_relative_and_out_of_root_paths_refused(
     assert inside.startswith("✅")
 
 
+def _link_dir(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))  # needs no privileges
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("linked", ["csv-double", "csv-double/scripts"])
+async def test_export_does_not_follow_links_out_of_the_portable_root(
+    storage: Storage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: str
+) -> None:
+    await server.create_skill(_skill())
+    allowed, outside = tmp_path / "allowed", tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    monkeypatch.setenv("SKILL_ORCHESTRATOR_PORTABLE_ROOT", str(allowed))
+    _link_dir(allowed / linked, outside)
+
+    refused = await server.export_skill("csv_double", str(allowed), overwrite=True)
+    assert refused.startswith("Error:") and "links outside the allowed folder" in refused
+    assert list(outside.iterdir()) == []
+    assert not (allowed / "csv-double" / "SKILL.md").exists()  # nothing was written at all
+
+    monkeypatch.setenv("SKILL_ORCHESTRATOR_EXPORT_FOLLOW_LINKS", "on")
+    assert (await server.export_skill("csv_double", str(allowed), overwrite=True)).startswith("✅")
+    assert list(outside.iterdir())
+
+
+async def test_export_follows_links_that_stay_inside_the_portable_root(
+    storage: Storage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await server.create_skill(_skill())
+    real = tmp_path / "allowed" / "elsewhere"
+    real.mkdir(parents=True)
+    monkeypatch.setenv("SKILL_ORCHESTRATOR_PORTABLE_ROOT", str(tmp_path / "allowed"))
+    _link_dir(tmp_path / "allowed" / "csv-double", real)
+
+    out = await server.export_skill("csv_double", str(tmp_path / "allowed"))
+    assert out.startswith("✅") and (real / "SKILL.md").exists()
+
+
 # ----------------------------------------------------------------------------
 # Importing folders written by other tools
 # ----------------------------------------------------------------------------

@@ -77,7 +77,7 @@ This isn't just a tool server - it's infrastructure for **AI self-improvement** 
 ### Artifact System (Out-of-Band Storage)
 - **Store** large outputs without flooding context
 - **Retrieve** content in chunks as needed
-- **TTL-based** expiration for automatic cleanup
+- **TTL-based** expiration, plus automatic cleanup of old run output
 - **Handle-based** references (`artifact://...`) for efficiency
 
 ### Progressive Discovery
@@ -522,6 +522,9 @@ csv-row-count/
   included). `export_skill` won't write into a non-empty folder unless
   `overwrite=True`, and never deletes files. Set
   `SKILL_ORCHESTRATOR_PORTABLE_ROOT` to confine both tools to one folder.
+  Links that lead out of that folder are then refused; if you link skill
+  folders on purpose, set `SKILL_ORCHESTRATOR_EXPORT_FOLLOW_LINKS=on` to let
+  `export_skill` write through them.
 - `scripts/run.py` runs the code without the orchestrator; composition and
   state helpers (`invoke_skill`, `get_state`, ...) aren't available there.
 
@@ -594,6 +597,8 @@ When skills fail, error messages include:
 | `SKILL_ORCHESTRATOR_DEGRADED_WINDOW` | 20 | Number of recent runs (of the current version) considered |
 | `SKILL_ORCHESTRATOR_DEGRADED_MIN_RUNS` | 5 | Minimum recent runs before a skill can be degraded |
 | `SKILL_ORCHESTRATOR_PORTABLE_ROOT` | (unset) | If set, `export_skill` / `import_skill` only accept paths inside this folder |
+| `SKILL_ORCHESTRATOR_EXPORT_FOLLOW_LINKS` | off | `on` lets `export_skill` write through links that lead outside `SKILL_ORCHESTRATOR_PORTABLE_ROOT` |
+| `SKILL_ORCHESTRATOR_ARTIFACT_MAX_UNUSED_DAYS` | 90 | Delete run output nobody has read for this many days (see [Artifact lifetime](#artifact-lifetime)). `0` = keep forever |
 | `SKILL_ORCHESTRATOR_TRUST_TIER` | standard | `trusted`, `standard` or `restricted` (see [Trust tiers](#trust-tiers)). An unknown value means `restricted` |
 | `SKILL_ORCHESTRATOR_MEMORY_LIMIT_MB` | per tier | Override the tier's memory limit (`0`/`off` = none) |
 | `SKILL_ORCHESTRATOR_FILE_SIZE_LIMIT_MB` | per tier | Override the tier's largest-file-written limit (`0`/`off` = none; POSIX only) |
@@ -631,6 +636,23 @@ await invoke_skill({
     ├── {id}.meta.json           # Artifact metadata (MIME type, size, TTL)
     └── {id}.data                # Artifact binary content
 ```
+
+### Artifact lifetime
+
+Cleanup runs in the background, at most once a day, when a run stores its
+output. It deletes only:
+
+- artifacts whose own TTL has passed (`ttl_seconds`, `artifact_ttl_seconds`);
+- output the server stored by itself (`invoke_skill`, `execute_code`) without
+  a TTL, once nobody has read it for
+  `SKILL_ORCHESTRATOR_ARTIFACT_MAX_UNUSED_DAYS` (default 90) and its ID is not
+  mentioned in any saved state or skill.
+
+It never deletes what you stored with `store_artifact` without a TTL, nor
+anything stored before this cleanup existed (old files have no marker saying
+who stored them; delete those by hand if you want the space back). To keep a
+run's output for good, save its `artifact://` ID in state or store the content
+with `store_artifact`.
 
 ### Storage Design Principles
 
