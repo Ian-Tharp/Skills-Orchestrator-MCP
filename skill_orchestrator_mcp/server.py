@@ -2088,6 +2088,8 @@ async def _run_code(
     writes are dropped even when the run succeeds (verification runs).
     """
 
+    # The operator's maximum applies whatever the client asked for.
+    timeout = min(timeout, MAX_EXECUTION_TIME_LIMIT)
     policy = trust_tiers.current_policy()
     exec_mode = os.environ.get("SKILL_ORCHESTRATOR_EXEC_MODE", "subprocess").strip().lower()
     # The restricted tier never runs code inside the server.
