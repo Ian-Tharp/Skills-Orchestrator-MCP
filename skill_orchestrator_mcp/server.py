@@ -4148,6 +4148,7 @@ def get_artifact_resource(artifact_id: str) -> str:
 
 def run_server() -> None:
     """Run the MCP server."""
+    process_tree.protect_server_process()
     mcp.run()
 
 
