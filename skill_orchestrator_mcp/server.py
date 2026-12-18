@@ -256,7 +256,7 @@ def _load_skill(name: str) -> Optional[Dict[str, Any]]:
         return None
     path = _get_skill_path(name)
     if path.exists():
-        with open(path, 'r') as f:
+        with fileio.open_text(path) as f:
             return cast(Dict[str, Any], json.load(f))
     return None
 
@@ -293,7 +293,7 @@ def _load_state(namespace: str) -> Dict[str, Any]:
     """Load state from disk."""
     path = _get_state_path(namespace)
     if path.exists():
-        with open(path, 'r', encoding='utf-8') as f:
+        with fileio.open_text(path) as f:
             return cast(Dict[str, Any], json.load(f))
     return {}
 
@@ -1464,6 +1464,19 @@ def _state_apply(data, op):
     return _state_nested_delete(data, op['key'])
 
 
+def _state_open(path):
+    # On Windows, opening a state file fails while another process is replacing
+    # it: retry briefly (same as fileio.open_text, which isn't importable here).
+    import os as _os
+    import time as _time
+    for attempt in range(9 if _os.name == 'nt' else 0):
+        try:
+            return open(path, 'r', encoding='utf-8')
+        except PermissionError:
+            _time.sleep(0.02 * (attempt + 1))
+    return open(path, 'r', encoding='utf-8')
+
+
 def _state_namespace_data(namespace):
     import json as _json
     import os as _os
@@ -1475,7 +1488,7 @@ def _state_namespace_data(namespace):
         if state_dir:
             path = _os.path.join(state_dir, namespace + '.json')
             if _os.path.exists(path):
-                with open(path, 'r', encoding='utf-8') as f:
+                with _state_open(path) as f:
                     loaded = _json.load(f)
                 if isinstance(loaded, dict):
                     data = loaded
@@ -2875,7 +2888,7 @@ def _delete_skill_locked(name: str, confirm: bool = False, force: bool = False) 
                 "break them. Update those skills first, or pass force=True to delete anyway."
             )
 
-        path.unlink()
+        fileio.unlink(path)
         SKILL_INDEX.remove(name)
         USAGE_TRACKER.remove(name)
         SKILL_VERSIONS.remove_all(name)

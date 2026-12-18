@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Deque, Dict, Iterable, List, Mapping, Optional, Tuple
 
+from . import fileio
 from .locking import file_lock
 
 DEFAULT_TELEMETRY_FILENAME = "executions.jsonl"
@@ -319,7 +320,7 @@ class ExecutionTelemetry:
             self._line_count = 0
             return []
         out: List[Dict[str, Any]] = []
-        with self._path.open("r", encoding="utf-8") as f:
+        with fileio.open_text(self._path) as f:
             for line in f:
                 line = line.strip()
                 if not line:

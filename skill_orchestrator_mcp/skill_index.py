@@ -147,7 +147,7 @@ class SkillIndex:
 
         if self._index_path.exists():
             try:
-                with self._index_path.open("r", encoding="utf-8") as f:
+                with fileio.open_text(self._index_path) as f:
                     raw = json.load(f)
                 if raw.get("schema_version") == INDEX_SCHEMA_VERSION and isinstance(
                     raw.get("skills_by_name"), dict
@@ -172,7 +172,7 @@ class SkillIndex:
                 continue
 
             try:
-                with path.open("r", encoding="utf-8") as f:
+                with fileio.open_text(path) as f:
                     skill = json.load(f)
                 name = str(skill.get("name", "")).strip()
                 if not name:

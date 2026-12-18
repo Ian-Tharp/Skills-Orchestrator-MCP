@@ -107,7 +107,7 @@ class UsageTracker:
         if not self._path.exists():
             return
         try:
-            with self._path.open("r", encoding="utf-8") as f:
+            with fileio.open_text(self._path) as f:
                 raw = json.load(f)
             if isinstance(raw, dict):
                 self._counts = {str(k): int(v or 0) for k, v in raw.items()}

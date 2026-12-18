@@ -128,7 +128,7 @@ class SkillVersionStore:
         if not path.exists():
             return None
         try:
-            with path.open("r", encoding="utf-8") as f:
+            with fileio.open_text(path) as f:
                 data = json.load(f)
         except (OSError, ValueError):
             return None

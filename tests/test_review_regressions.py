@@ -10,15 +10,19 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
 from skill_orchestrator_mcp import server
 from skill_orchestrator_mcp import skill_contracts as contracts
 from skill_orchestrator_mcp.models import CreateSkillInput, InvokeSkillInput, ReturnMode
+from skill_orchestrator_mcp.skill_index import SkillIndex
 from skill_orchestrator_mcp.telemetry import ExecutionTelemetry
+from skill_orchestrator_mcp.usage_stats import UsageTracker
 
 from .conftest import Storage
 
@@ -639,3 +643,62 @@ def test_servers_starting_at_the_same_time_do_not_crash(tmp_path: Path) -> None:
             server.USAGE_TRACKER.flush()
     """
     _run_workers(script, tmp_path, n=4)
+
+
+@contextmanager
+def _briefly_locked(path: Path) -> Iterator[None]:
+    """Hold `path` with no sharing for 0.15 s, as a concurrent os.replace does for an instant."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    generic_read, open_existing = 0x80000000, 3
+    handle = k32.CreateFileW(str(path), generic_read, 0, None, open_existing, 0, None)
+    assert handle != wintypes.HANDLE(-1).value, ctypes.get_last_error()
+    timer = threading.Timer(0.15, k32.CloseHandle, [handle])
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.join()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing violations")
+async def test_readers_wait_out_a_concurrent_replace(storage: Storage) -> None:
+    # Reads used to fail (or silently return nothing) while another server
+    # process was replacing the same file.
+    await _create("shared_skill", "__result__ = get_state('k')")
+    server._save_state("default", {"k": "from-state"})
+    server.USAGE_TRACKER.increment("shared_skill", by=7)
+    server.USAGE_TRACKER.flush()
+    server.TELEMETRY.record(kind="skill", status="ok", duration_ms=1, skill_name="shared_skill")
+    skill_path = storage.skills_dir / "shared_skill.json"
+
+    with _briefly_locked(skill_path):
+        assert (server._load_skill("shared_skill") or {})["name"] == "shared_skill"
+    with _briefly_locked(skill_path):
+        server.SKILL_INDEX.rebuild()
+    assert "shared_skill" in server.SKILL_INDEX.all()
+    with _briefly_locked(server.SKILL_INDEX.index_path):
+        assert "shared_skill" in SkillIndex(storage.skills_dir).all()
+    with _briefly_locked(storage.state_dir / "default.json"):
+        assert server._load_state("default") == {"k": "from-state"}
+    with _briefly_locked(server.USAGE_TRACKER.path):
+        assert UsageTracker(storage.skills_dir).get("shared_skill") == 7
+    with _briefly_locked(server.SKILL_VERSIONS.root / "shared_skill" / "v1.json"):
+        assert server.SKILL_VERSIONS.get("shared_skill", 1) is not None
+    with _briefly_locked(server.TELEMETRY.path):
+        assert len(server.TELEMETRY.records()) == 1
+
+    # The state bridge reads the file from inside the child process.
+    helpers: dict[str, object] = {}
+    exec(server._HELPER_FUNCTIONS, helpers)
+    helpers.update(_state_dir=str(storage.state_dir), _state_ops=[], _state_cache={})
+    with _briefly_locked(storage.state_dir / "default.json"):
+        assert eval("get_state('k')", helpers) == "from-state"
+
+    with _briefly_locked(skill_path):
+        assert "permanently deleted" in server._delete_skill_locked("shared_skill", confirm=True)
+    assert not skill_path.exists()
