@@ -153,6 +153,11 @@ MAX_EXECUTION_TIME = max(
 MAX_OUTPUT_SIZE = 100_000  # characters
 # Bytes of stdout (and of stderr) held in memory per run; the rest is read and dropped.
 MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+# Largest __result__ (as JSON) a run may hand back; longer ones are cut to the
+# first MAX_OUTPUT_SIZE characters. 0 = no limit.
+MAX_RESULT_BYTES = max(0, _get_int_env("SKILL_ORCHESTRATOR_MAX_RESULT_MB", 16)) * 1024 * 1024
+# Room for everything else a run reports (mostly its pending state writes).
+MAX_REPORT_OVERHEAD_BYTES = 256 * 1024 * 1024
 
 # Subprocess termination grace period (avoid hangs after kill on Windows)
 SUBPROCESS_TERMINATION_GRACE_SECONDS = max(
@@ -570,12 +575,6 @@ async def _verify_skill(skill: Dict[str, Any]) -> verification.VerificationRepor
         if schema_ok:
             assert isinstance(schema, dict)
             parameters = contracts.apply_defaults(schema, parameters)
-            errors = contracts.validate_params(schema, parameters)
-            if errors:
-                results.append(
-                    verification.CaseResult(label, False, "invalid parameters: " + "; ".join(errors))
-                )
-                continue
         outcome = await _run_code(
             code=str(skill['code']),
             context={
@@ -591,8 +590,16 @@ async def _verify_skill(skill: Dict[str, Any]) -> verification.VerificationRepor
             current_skill_name=name,
             registry_overrides=overrides,
             commit_state=False,
+            params_schema=schema if schema_ok else None,
         )
-        if outcome.status != STATUS_OK:
+        if outcome.status == STATUS_REJECTED or outcome.schema_error:
+            problem = outcome.schema_error or (
+                "invalid parameters: " + "; ".join(outcome.param_errors)
+            )
+            results.append(
+                verification.CaseResult(label, False, problem, outcome.duration_ms)
+            )
+        elif outcome.status != STATUS_OK:
             results.append(
                 verification.CaseResult(
                     label, False, outcome.error or outcome.status, outcome.duration_ms
@@ -948,29 +955,18 @@ async def invoke_skill(params: InvokeSkillInput) -> str:
             )
         warnings.extend(f"Unmet dependency: {d}" for d in report.missing)
 
-    # Contract 2: parameters must satisfy the skill's parameters_schema.
+    # Contract 2: parameters must satisfy the skill's parameters_schema. The
+    # check itself runs in the child, before the skill's code (see _run_code).
     parameters: Dict[str, Any] = dict(params.parameters or {})
     schema = skill.get('parameters_schema')
     mode = contracts.schema_enforcement_mode()
+    params_schema: Any = None
+    schema_error: Optional[str] = None
     if schema is not None and mode != contracts.ENFORCE_OFF:
         schema_error = contracts.check_schema(schema)
-        errors: List[str] = []
         if not schema_error:
             parameters = contracts.apply_defaults(schema, parameters)
-            try:
-                errors = contracts.validate_params(schema, parameters)
-            except contracts.SchemaUsageError as e:
-                schema_error = f"schema could not be applied ({e})"
-        if schema_error:
-            warnings.append(f"Parameters not validated: {schema_error}. Fix it with update_skill.")
-        else:
-            if errors and mode == contracts.ENFORCE_STRICT:
-                return await _reject(
-                    f"Invalid parameters for skill '{params.skill_name}':\n"
-                    + "\n".join(f"- {e}" for e in errors)
-                    + "\nUse get_skill to see its parameters_schema."
-                )
-            warnings.extend(f"Parameter schema violation: {e}" for e in errors)
+            params_schema = None if schema is True or schema == {} else schema
 
     # Prepare execution namespace
     namespace = {
@@ -988,8 +984,20 @@ async def invoke_skill(params: InvokeSkillInput) -> str:
         timeout=params.timeout,
         capture_output=params.capture_output,
         enable_composition=True,
-        current_skill_name=params.skill_name
+        current_skill_name=params.skill_name,
+        params_schema=params_schema,
+        params_strict=mode == contracts.ENFORCE_STRICT,
     )
+    if outcome.status == STATUS_REJECTED:
+        return await _reject(
+            f"Invalid parameters for skill '{params.skill_name}':\n"
+            + "\n".join(f"- {e}" for e in outcome.param_errors)
+            + "\nUse get_skill to see its parameters_schema."
+        )
+    schema_error = schema_error or outcome.schema_error
+    if schema_error:
+        warnings.append(f"Parameters not validated: {schema_error}. Fix it with update_skill.")
+    warnings.extend(f"Parameter schema violation: {e}" for e in outcome.param_errors)
     await asyncio.to_thread(
         _record_outcome, outcome, kind=KIND_SKILL, skill_name=params.skill_name, skill_version=version
     )
@@ -1165,6 +1173,11 @@ class ExecutionOutcome:
     state_writes: int = 0
     # The run's __result__ (JSON-decoded), used by the verified-save gate.
     result: Any = None
+    # Parameters that fail the schema. With `params_strict` the code did not
+    # run and status is "rejected".
+    param_errors: List[str] = field(default_factory=list)
+    # Why the schema could not be applied (the code ran unchecked).
+    schema_error: Optional[str] = None
 
 
 def _record_outcome(
@@ -1895,6 +1908,26 @@ def _apply_limits(limits):
             _set("RLIMIT_NPROC", 0, "subprocesses")
     return failures
 
+def _check_params(contracts_path, schema, params):
+    # Load the server's own validation code by path: the package itself may
+    # not be importable from here.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_skill_contracts", contracts_path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
+    return module.check_params(schema, params)
+
+def _clip(text, limit):
+    # Keep both ends of a huge error message or traceback.
+    if not limit or not isinstance(text, str) or len(text) <= limit:
+        return text
+    half = limit // 2
+    return f"{text[:half]}\\n... [{len(text) - 2 * half} characters omitted] ...\\n{text[-half:]}"
+
 def main():
     payload_path = sys.argv[1]
     with open(payload_path, "r", encoding="utf-8") as f:
@@ -1943,8 +1976,18 @@ def main():
     result = None
     exec_ms = None
     exit_code = None
+    param_errors = []
+    schema_error = None
 
     try:
+        # Before any skill code, and inside the run's time limit.
+        if payload.get("params_schema") is not None:
+            param_errors, schema_error = _check_params(
+                payload["contracts_path"], payload["params_schema"], context.get("params")
+            )
+            if param_errors and payload.get("params_strict"):
+                raise ValueError("Invalid parameters: " + "; ".join(param_errors))
+
         # Execute common imports first
         exec(common_imports, namespace)
 
@@ -2008,8 +2051,18 @@ def main():
     # Serialize the result on its own so an unserializable value (tuple keys,
     # cycles) degrades to its repr instead of losing the whole payload.
     result_note = None
+    max_output = payload.get("max_output_chars")
+    max_result = payload.get("max_result_chars")
     try:
-        json.dumps(result, default=str)
+        result_json = json.dumps(result, default=str)
+        if max_result and len(result_json) > max_result:
+            result_note = (
+                f"__result__ is {len(result_json):,} characters of JSON, over the "
+                f"{max_result:,} limit; only the first {max_output:,} were kept. Return a "
+                "summary, or write large data to a file."
+            )
+            result = (result if isinstance(result, str) else result_json)[:max_output]
+        del result_json
     except Exception as e:
         result_note = f"__result__ is not JSON-serializable ({type(e).__name__}: {e}); showing repr()"
         try:
@@ -2017,10 +2070,13 @@ def main():
         except Exception:
             result = f"<unrepresentable {type(result).__name__}>"
 
+    for call in skill_trace:
+        if isinstance(call, dict):
+            call["error"] = _clip(call.get("error"), max_output)
     out = {
-        "error": error,
+        "error": _clip(error, max_output),
         "error_type": error_type,
-        "traceback": tb,
+        "traceback": _clip(tb, max_output),
         "result": result,
         "result_note": result_note,
         "exec_ms": exec_ms,
@@ -2029,10 +2085,12 @@ def main():
         "state_ops_discarded": len(state_ops) if error is not None else 0,
         "trace": skill_trace,
         "limit_failures": limit_failures,
+        "param_errors": param_errors,
+        "schema_error": schema_error,
     }
     if result_path:
         try:
-            text = json.dumps(out, indent=2, default=str)
+            text = json.dumps(out, default=str)
         except Exception as e:
             text = json.dumps({
                 "error": f"Failed to serialize execution result: {type(e).__name__}: {e}",
@@ -2076,6 +2134,8 @@ async def _run_code(
     current_skill_name: Optional[str] = None,
     registry_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
     commit_state: bool = True,
+    params_schema: Any = None,
+    params_strict: bool = True,
 ) -> ExecutionOutcome:
     """Internal code execution implementation.
 
@@ -2086,6 +2146,10 @@ async def _run_code(
     `registry_overrides` replaces registry entries for this run (used to test
     a skill that is not saved yet). With `commit_state=False`, state-bridge
     writes are dropped even when the run succeeds (verification runs).
+
+    `params_schema` (already checked with `contracts.check_schema`) is applied
+    to ``context['params']`` before the code runs. With `params_strict` a
+    violation means the code does not run and the outcome is "rejected".
     """
 
     # The operator's maximum applies whatever the client asked for.
@@ -2094,7 +2158,19 @@ async def _run_code(
     exec_mode = os.environ.get("SKILL_ORCHESTRATOR_EXEC_MODE", "subprocess").strip().lower()
     # The restricted tier never runs code inside the server.
     if exec_mode == "inprocess" and policy.allow_inprocess:
-        return _run_inprocess(code, context, capture_output)
+        param_errors: List[str] = []
+        schema_error: Optional[str] = None
+        if params_schema is not None:
+            param_errors, schema_error = contracts.check_params(
+                params_schema, (context or {}).get("params")
+            )
+        if param_errors and params_strict:
+            return ExecutionOutcome(
+                text="", status=STATUS_REJECTED, duration_ms=0.0, param_errors=param_errors
+            )
+        outcome = _run_inprocess(code, context, capture_output)
+        outcome.param_errors, outcome.schema_error = param_errors, schema_error
+        return outcome
 
     # -------------------- Subprocess execution path (default) --------------------
     started = time.perf_counter()
@@ -2138,6 +2214,11 @@ async def _run_code(
                 "limits": policy.limits.to_payload(),
                 "limits_required": policy.limits_required,
                 "start_gate": tree.start_gate,
+                "params_schema": params_schema,
+                "params_strict": params_strict,
+                "contracts_path": contracts.__file__,
+                "max_output_chars": MAX_OUTPUT_SIZE,
+                "max_result_chars": MAX_RESULT_BYTES,
             }
             payload_path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
 
@@ -2248,8 +2329,18 @@ async def _run_code(
             discarded = 0
             trace: List[Dict[str, Any]] = []
             result_note: Optional[str] = None
+            param_errors = []
+            schema_error = None
             limit_warnings: List[str] = list(tree.warnings)
-            if result_path.exists():
+            report_size = result_path.stat().st_size if result_path.exists() else None
+            max_report = MAX_RESULT_BYTES + MAX_REPORT_OVERHEAD_BYTES
+            if report_size is not None and MAX_RESULT_BYTES and report_size > max_report:
+                error = (
+                    f"The run reported {report_size:,} bytes (result, state writes and nested "
+                    f"calls), over the {max_report:,} limit. No state was written."
+                )
+                error_type = "ResultPayloadError"
+            elif report_size is not None:
                 try:
                     result_payload = json.loads(result_path.read_text(encoding="utf-8"))
                     limit_warnings.extend(
@@ -2265,6 +2356,8 @@ async def _run_code(
                     discarded = int(result_payload.get("state_ops_discarded") or 0)
                     trace = list(result_payload.get("trace") or [])
                     result_note = result_payload.get("result_note")
+                    param_errors = list(result_payload.get("param_errors") or [])
+                    schema_error = result_payload.get("schema_error")
                 except Exception:
                     error = "Failed to read execution result payload"
                     error_type = "ResultPayloadError"
@@ -2349,6 +2442,9 @@ async def _run_code(
             if timed_out:
                 status = STATUS_TIMEOUT
                 error_summary: Optional[str] = f"Timed out after {timeout}s"
+            elif param_errors and params_strict:
+                status = STATUS_REJECTED
+                error_summary = str(error)
             elif error is not None:
                 status = STATUS_ERROR
                 error_summary = (
@@ -2367,6 +2463,8 @@ async def _run_code(
                 trace=trace,
                 state_writes=state_writes,
                 result=result_obj,
+                param_errors=param_errors,
+                schema_error=schema_error,
             )
     except Exception:
         return ExecutionOutcome(

@@ -15,6 +15,12 @@ A skill declares two contracts:
   invocation (top-level and nested) are validated against it. Top-level
   ``default`` values from the schema are filled in for missing properties.
 
+Validating parameters can take arbitrarily long (a slow regular expression in
+``pattern``, for example) and cannot be interrupted from another thread. So
+the server never validates in its own process: the runner loads this file by
+path and calls ``check_params`` in the child, inside the run's time limit.
+That is why this module must not import other modules of the package.
+
 This module also finds the skills a skill calls (``invoke_skill('name', ...)``
 with a literal name), so deleting a skill other skills depend on can be
 flagged.
@@ -347,6 +353,14 @@ def validate_params(schema: Any, params: Any) -> List[str]:
     if len(errors) > _MAX_SCHEMA_ERRORS:
         out.append(f"... and {len(errors) - _MAX_SCHEMA_ERRORS} more")
     return out
+
+
+def check_params(schema: Any, params: Any) -> Tuple[List[str], Optional[str]]:
+    """(parameter errors, why the schema could not be applied). Never raises."""
+    try:
+        return validate_params(schema, params), None
+    except SchemaUsageError as e:
+        return [], f"schema could not be applied ({e})"
 
 
 def apply_defaults(schema: Any, params: Mapping[str, Any]) -> Dict[str, Any]:
