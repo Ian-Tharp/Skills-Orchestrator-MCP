@@ -244,3 +244,43 @@ async def test_inprocess_mode_basic_result_and_error(monkeypatch: pytest.MonkeyP
 
     assert '"v": 1' in ok and "p" in ok
     assert "**Error:**" in err and "missing" in err
+
+
+# ----------------------------------------------------------------------------
+# Size of what a run reports back
+# ----------------------------------------------------------------------------
+
+
+async def test_oversized_result_is_cut_but_state_writes_are_kept(
+    storage: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "MAX_RESULT_BYTES", 200_000)
+    outcome = await server._run_code("set_state('k', 'v' * 300_000)\n__result__ = 'r' * 300_000")
+
+    assert outcome.status == server.STATUS_OK
+    assert outcome.result == "r" * server.MAX_OUTPUT_SIZE
+    assert "300,002 characters of JSON, over the 200,000 limit" in outcome.text
+    assert server._load_state("default") == {"k": "v" * 300_000}
+
+
+async def test_result_limit_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "MAX_RESULT_BYTES", 0)
+    outcome = await server._run_code("__result__ = 'r' * 300_000")
+    assert outcome.result == "r" * 300_000
+
+
+async def test_oversized_report_is_refused_without_writing_state(
+    storage: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "MAX_REPORT_OVERHEAD_BYTES", 1000)
+    monkeypatch.setattr(server, "MAX_RESULT_BYTES", 1000)
+    outcome = await server._run_code("set_state('k', 'v' * 5000)")
+
+    assert outcome.status == server.STATUS_ERROR and "No state was written" in outcome.text
+    assert server._load_state("default") == {}
+
+
+async def test_huge_error_message_is_clipped() -> None:
+    outcome = await server._run_code("raise ValueError('start' + 'x' * 1_000_000 + 'end')")
+    assert len(outcome.text) < 3 * server.MAX_OUTPUT_SIZE
+    assert "start" in outcome.text and "end" in outcome.text and "characters omitted" in outcome.text

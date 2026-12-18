@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -242,3 +244,61 @@ async def test_get_skill_lists_called_skills(storage: Storage) -> None:
     await _create("caller", "__result__ = invoke_skill('callee')")
 
     assert "Calls skills:** callee" in await server.get_skill("caller")
+
+
+SLOW_SCHEMA = {"type": "object", "properties": {"s": {"type": "string", "pattern": "^(a+)+$"}}}
+SLOW_PARAMS = {"s": "a" * 40 + "!"}
+
+
+async def test_slow_schema_pattern_is_stopped_by_the_timeout(storage: Storage) -> None:
+    # Parameters used to be validated inside the server, where nothing could stop this.
+    await _create("slow_schema", "set_state('ran', True)", parameters_schema=SLOW_SCHEMA)
+
+    ticks = 0
+
+    async def server_stays_responsive() -> None:
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.05)
+            ticks += 1
+
+    ticker = asyncio.ensure_future(server_stays_responsive())
+    out = await server.invoke_skill(
+        InvokeSkillInput(
+            skill_name="slow_schema",
+            parameters=SLOW_PARAMS,
+            timeout=2,
+            return_mode=ReturnMode.FULL,
+        )
+    )
+    ticker.cancel()
+
+    assert "timed out after 2s" in out
+    assert ticks >= 10
+    assert not (storage.state_dir / "default.json").exists()
+
+
+async def test_slow_schema_pattern_in_a_test_case_is_stopped(storage: Storage) -> None:
+    msg = await _create(
+        "slow_test_case",
+        "__result__ = 1",
+        parameters_schema=SLOW_SCHEMA,
+        tests=[{"parameters": SLOW_PARAMS, "timeout": 2}],
+    )
+    assert "was not saved" in msg and "Timed out after 2s" in msg
+
+
+@pytest.mark.parametrize("exec_mode", ["subprocess", "inprocess"])
+async def test_rejected_run_executes_nothing_in_either_mode(
+    storage: Storage, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exec_mode: str
+) -> None:
+    marker = tmp_path / "ran"
+    await _create(
+        "typed_marker", f"Path({str(marker)!r}).write_text('x')", parameters_schema=NUM_SCHEMA
+    )
+    monkeypatch.setenv("SKILL_ORCHESTRATOR_EXEC_MODE", exec_mode)
+
+    assert "Invalid parameters for skill 'typed_marker'" in await _invoke("typed_marker", {"n": -1})
+    assert not marker.exists()
+    await _invoke("typed_marker", {"n": 1})
+    assert marker.exists()

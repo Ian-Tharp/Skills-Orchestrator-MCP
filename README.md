@@ -401,7 +401,7 @@ An update that changes nothing does not create a version.
 - **`parameters_schema`** must be a valid JSON Schema for an object (the draft
   is taken from `$schema`, default 2020-12; every `$ref` must resolve inside
   the schema, since remote references are never fetched). Every invocation is validated against it before
-  the skill runs, and top-level `default` values are filled in. Control this with
+  the skill runs (in the skill's process, so a slow schema counts against the run's timeout), and top-level `default` values are filled in. Control this with
   `SKILL_ORCHESTRATOR_SCHEMA_ENFORCEMENT` (`strict`, `warn`, `off`). Legacy
   skills whose stored schema is invalid run with a warning.
 - **Skill-to-skill references** (`invoke_skill('name', ...)` with a literal
@@ -586,6 +586,7 @@ When skills fail, error messages include:
 | `SKILL_ORCHESTRATOR_DEPENDENCY_ENFORCEMENT` | strict | Dependency checks: `strict` (refuse), `warn` (run and report), `off` |
 | `SKILL_ORCHESTRATOR_TELEMETRY` | on | Set to `off` to stop recording executions |
 | `SKILL_ORCHESTRATOR_TELEMETRY_MAX_RECORDS` | 10000 | Telemetry log size cap (oldest records dropped) |
+| `SKILL_ORCHESTRATOR_MAX_RESULT_MB` | 16 | Largest `__result__` (as JSON) a run may return. A larger one is cut to its first 100,000 characters, with a note; the run still succeeds and its state writes are kept. `0` = no limit |
 | `SKILL_ORCHESTRATOR_MAX_SKILL_VERSIONS` | 50 | Snapshots kept per skill |
 | `SKILL_ORCHESTRATOR_ENV_PASSTHROUGH` | (empty) | Comma-separated extra env var names copied into the skill process (see [Security](#security-considerations)) |
 | `SKILL_ORCHESTRATOR_REQUIRE_VERIFIED_SKILLS` | off | `on` refuses to save skills that have no runnable test cases (unless saved as drafts) |
